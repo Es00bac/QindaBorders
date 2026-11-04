@@ -168,8 +168,12 @@ void PortalCapture::release(QPointF cursor)
         return;
     callDirect(QStringLiteral("Release"), {{QStringLiteral("activation_id"), m_activationId},
                                           {QStringLiteral("cursor_position"), QVariant::fromValue(cursor)}});
-    // The compositor answers with Deactivated; stay Active until then so the
-    // controller does not race a second activation.
+    // AGENT-GUARD: our own Release ends the activation *now*. The QindaQt
+    // backend does not reliably send Deactivated for a client Release (seen
+    // live 2026-11-03: Release of activation 3, no Deactivated, then
+    // Activated 4). Waiting for it left us "Active", so the next crossing was
+    // ignored while the compositor kept the user's input captured.
+    setPhase(Phase::Armed);
 }
 
 void PortalCapture::request(const QString &method, QVariantList arguments, ResponseHandler handler)
@@ -314,17 +318,22 @@ void PortalCapture::callDirect(const QString &method, const QVariantMap &options
 
 void PortalCapture::onActivated(const QDBusObjectPath &session, const QVariantMap &options)
 {
-    if (session.path() != m_session || m_phase != Phase::Armed)
+    if (session.path() != m_session || (m_phase != Phase::Armed && m_phase != Phase::Active))
         return;
-    m_activationId = options.value(QStringLiteral("activation_id")).toUInt();
+    const uint id = options.value(QStringLiteral("activation_id")).toUInt();
+    if (m_phase == Phase::Active && id == m_activationId)
+        return;
+    m_activationId = id;
     const QPointF cursor = qdbus_cast<QPointF>(options.value(QStringLiteral("cursor_position")));
     setPhase(Phase::Active);
     Q_EMIT activated(cursor);
 }
 
-void PortalCapture::onDeactivated(const QDBusObjectPath &session, const QVariantMap &)
+void PortalCapture::onDeactivated(const QDBusObjectPath &session, const QVariantMap &options)
 {
-    if (session.path() != m_session || m_phase != Phase::Active)
+    // A late Deactivated for an activation we already released is ignored.
+    const uint id = options.value(QStringLiteral("activation_id"), m_activationId).toUInt();
+    if (session.path() != m_session || m_phase != Phase::Active || id != m_activationId)
         return;
     setPhase(Phase::Armed);
     Q_EMIT deactivated();
