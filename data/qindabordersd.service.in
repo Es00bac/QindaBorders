@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# User service (systemctl --user): shares this keyboard and mouse with the
+# configured peer and replays the peer's. Starts with the user manager and
+# waits (retrying) for the compositor and portal: QindaQt sessions do not
+# activate graphical-session.target. Never root; needs the session bus,
+# the desktop portal, and /dev/uinput through the `input` group.
+[Unit]
+Description=QindaBorders keyboard and mouse sharing
+Documentation=file://@CMAKE_INSTALL_FULL_DOCDIR@/README.md
+
+[Service]
+Type=dbus
+BusName=org.qindaqt.Borders1
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/qindabordersd
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
