@@ -14,7 +14,9 @@ EGIT_REPO_URI="file://~/git/QindaBorders.git
 	file://~/work_space/QindaBorders"
 # AGENT-NOTE: pin the reviewed commit here and bump the revision with it;
 # an unpinned git-r3 ebuild builds whatever the hub holds.
-EGIT_COMMIT="@COMMIT@"
+# 8cade61: first release; live-tested qinda <-> qinda-top (repeated crossings
+# both ways), ctest 3/3 suites on both hosts.
+EGIT_COMMIT="8cade61e91d24c33ecb246352c4ca5e407bd9e33"
 
 LICENSE="GPL-3+"
 SLOT="0"
