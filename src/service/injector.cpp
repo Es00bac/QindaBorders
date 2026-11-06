@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "injector.h"
 
+#include "devicecaps.h"
+
 #include <QLoggingCategory>
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
-#include <functional>
 #include <fcntl.h>
 #include <linux/uinput.h>
+#include <optional>
+#include <span>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <utility>
 
 Q_LOGGING_CATEGORY(lcInject, "qindaborders.inject")
 
@@ -37,8 +41,46 @@ void emitEvent(int fd, quint16 type, quint16 code, qint32 value)
 
 void sync(int fd) { emitEvent(fd, EV_SYN, SYN_REPORT, 0); }
 
-int create(const char *name, quint16 product, const std::function<bool(int)> &configure, QString *error)
+bool absAxis(int fd, quint16 code)
 {
+    uinput_abs_setup abs{};
+    abs.code = code;
+    abs.absinfo.minimum = 0;
+    abs.absinfo.maximum = kAbsMax;
+    return ioctl(fd, UI_ABS_SETUP, &abs) == 0;
+}
+
+// Declares every code of `ranges` with the uinput ioctl `request`.
+bool setBits(int fd, unsigned long request, std::span<const CodeRange> ranges)
+{
+    for (const CodeRange &range : ranges)
+        for (int code = range.first; code <= range.last; ++code)
+            if (ioctl(fd, request, code) != 0)
+                return false;
+    return true;
+}
+
+// AGENT-CONTRACT: this is the only place a DeviceCaps table reaches the
+// kernel (see src/core/devicecaps.h). UI_ABS_SETUP also sets the axis' bit.
+bool applyCaps(int fd, const DeviceCaps &caps)
+{
+    for (quint16 type : eventTypes(caps))
+        if (ioctl(fd, UI_SET_EVBIT, type) != 0)
+            return false;
+    if (!setBits(fd, UI_SET_KEYBIT, caps.keys) || !setBits(fd, UI_SET_RELBIT, caps.rels)
+        || !setBits(fd, UI_SET_MSCBIT, caps.misc))
+        return false;
+    for (const CodeRange &range : caps.absolutes)
+        for (int code = range.first; code <= range.last; ++code)
+            if (!absAxis(fd, quint16(code)))
+                return false;
+    return true;
+}
+
+int create(const QByteArray &namePrefix, VirtualDevice device, QString *error)
+{
+    const DeviceCaps &caps = deviceCaps(device);
+    const QByteArray name = namePrefix + ' ' + caps.role;
     const int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         *error = QStringLiteral("Can't open /dev/uinput (%1). Your user must be in the \"input\" group.")
@@ -48,10 +90,10 @@ int create(const char *name, quint16 product, const std::function<bool(int)> &co
     uinput_setup setup{};
     setup.id.bustype = BUS_VIRTUAL;
     setup.id.vendor = 0x1209; // pid.codes open vendor id
-    setup.id.product = product;
+    setup.id.product = caps.product;
     setup.id.version = 1;
-    std::strncpy(setup.name, name, UINPUT_MAX_NAME_SIZE - 1);
-    if (!configure(fd) || ioctl(fd, UI_DEV_SETUP, &setup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
+    std::strncpy(setup.name, name.constData(), UINPUT_MAX_NAME_SIZE - 1);
+    if (!applyCaps(fd, caps) || ioctl(fd, UI_DEV_SETUP, &setup) < 0 || ioctl(fd, UI_DEV_CREATE) < 0) {
         *error = QStringLiteral("Can't create the virtual %1: %2")
                      .arg(QString::fromLatin1(name), QString::fromLocal8Bit(strerror(errno)));
         ::close(fd);
@@ -69,16 +111,12 @@ void destroy(int &fd)
     }
 }
 
-bool absAxis(int fd, quint16 code)
-{
-    uinput_abs_setup abs{};
-    abs.code = code;
-    abs.absinfo.minimum = 0;
-    abs.absinfo.maximum = kAbsMax;
-    return ioctl(fd, UI_ABS_SETUP, &abs) == 0;
-}
-
 } // namespace
+
+Injector::Injector(QByteArray namePrefix)
+    : m_namePrefix(std::move(namePrefix))
+{
+}
 
 Injector::~Injector()
 {
@@ -89,32 +127,15 @@ bool Injector::open(QString *error)
 {
     if (isOpen())
         return true;
-    m_keyboard = create("QindaBorders keyboard", 0x0001, [](int fd) {
-        bool ok = ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0 && ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0;
-        for (int code = KEY_ESC; ok && code < BTN_MISC; ++code)
-            ok = ioctl(fd, UI_SET_KEYBIT, code) == 0;
-        for (int code = KEY_OK; ok && code < BTN_DPAD_UP; ++code)
-            ok = ioctl(fd, UI_SET_KEYBIT, code) == 0;
-        return ok;
-    }, error);
-    // AGENT-GUARD: no REL_X/REL_Y and no BTN_TOUCH/BTN_TOOL_* here. udev then
-    // tags it ID_INPUT_MOUSE with absolute axes (like a VM tablet) and libinput
-    // emits POINTER_MOTION_ABSOLUTE; adding either turns it into a relative
-    // mouse or a touch device and moveTo() stops being exact.
-    m_pointer = create("QindaBorders pointer", 0x0002, [](int fd) {
-        bool ok = ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0 && ioctl(fd, UI_SET_EVBIT, EV_ABS) == 0
-            && ioctl(fd, UI_SET_EVBIT, EV_REL) == 0 && ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0;
-        for (int code = BTN_LEFT; ok && code <= BTN_TASK; ++code)
-            ok = ioctl(fd, UI_SET_KEYBIT, code) == 0;
-        for (int code : {REL_WHEEL, REL_HWHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES})
-            ok = ok && ioctl(fd, UI_SET_RELBIT, code) == 0;
-        return ok && absAxis(fd, ABS_X) && absAxis(fd, ABS_Y);
-    }, error);
-    m_nudge = create("QindaBorders nudge", 0x0003, [](int fd) {
-        return ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0 && ioctl(fd, UI_SET_EVBIT, EV_REL) == 0
-            && ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0 && ioctl(fd, UI_SET_KEYBIT, BTN_LEFT) == 0
-            && ioctl(fd, UI_SET_RELBIT, REL_X) == 0 && ioctl(fd, UI_SET_RELBIT, REL_Y) == 0;
-    }, error);
+    // AGENT-GUARD: capabilities are set by the tables in src/core/devicecaps.cpp,
+    // not here. The pointer must keep two shapes, both tested: no REL_X/REL_Y
+    // and no BTN_TOUCH/BTN_TOOL_* (else udev/libinput stop treating it as an
+    // absolute mouse and moveTo() is no longer exact), and exactly
+    // left/right/middle plus EV_MSC (else the kernel's joydev driver gives it
+    // a /dev/input/js* node). Read the guards there before changing any.
+    m_keyboard = create(m_namePrefix, VirtualDevice::Keyboard, error);
+    m_pointer = create(m_namePrefix, VirtualDevice::Pointer, error);
+    m_nudge = create(m_namePrefix, VirtualDevice::Nudge, error);
     if (!isOpen() || m_nudge < 0) {
         close();
         return false;
@@ -143,9 +164,27 @@ void Injector::moveTo(QPointF global)
     sync(m_pointer);
 }
 
+int Injector::fdFor(VirtualDevice device) const
+{
+    switch (device) {
+    case VirtualDevice::Keyboard:
+        return m_keyboard;
+    case VirtualDevice::Pointer:
+        return m_pointer;
+    case VirtualDevice::Nudge:
+        return m_nudge;
+    }
+    Q_UNREACHABLE();
+}
+
 void Injector::button(quint32 code, bool pressed)
 {
-    if (code < BTN_LEFT || code > BTN_TASK)
+    // AGENT-GUARD: a button goes out of the device that declares it
+    // (deviceForButton): left/right/middle on the pointer, the other mouse
+    // buttons on the nudge device. Writing an undeclared code to a device is
+    // silently dropped by the kernel, so the click would just vanish.
+    const std::optional<VirtualDevice> device = deviceForButton(code);
+    if (!device)
         return;
     if (pressed == m_buttonsDown.contains(code))
         return;
@@ -153,8 +192,9 @@ void Injector::button(quint32 code, bool pressed)
         m_buttonsDown.insert(code);
     else
         m_buttonsDown.remove(code);
-    emitEvent(m_pointer, EV_KEY, quint16(code), pressed ? 1 : 0);
-    sync(m_pointer);
+    const int fd = fdFor(*device);
+    emitEvent(fd, EV_KEY, quint16(code), pressed ? 1 : 0);
+    sync(fd);
 }
 
 void Injector::key(quint32 code, bool pressed)
@@ -207,10 +247,17 @@ void Injector::releaseAll()
         emitEvent(m_keyboard, EV_KEY, quint16(code), 0);
     if (!m_keysDown.isEmpty())
         sync(m_keyboard);
-    for (quint32 code : std::as_const(m_buttonsDown))
-        emitEvent(m_pointer, EV_KEY, quint16(code), 0);
-    if (!m_buttonsDown.isEmpty())
-        sync(m_pointer);
+    // Held buttons sit on two devices (see button()): lift each where it went down.
+    QSet<int> touched;
+    for (quint32 code : std::as_const(m_buttonsDown)) {
+        if (const std::optional<VirtualDevice> device = deviceForButton(code)) {
+            const int fd = fdFor(*device);
+            emitEvent(fd, EV_KEY, quint16(code), 0);
+            touched.insert(fd);
+        }
+    }
+    for (int fd : std::as_const(touched))
+        sync(fd);
     m_keysDown.clear();
     m_buttonsDown.clear();
     m_wheelRemainderX = m_wheelRemainderY = 0;

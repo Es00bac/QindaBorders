@@ -21,10 +21,11 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS Core Network DBus)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBEI REQUIRED IMPORTED_TARGET libei-1.0)
 
-# Pure values (geometry, wire protocol, config): no D-Bus, no devices, so
-# every mapping and codec rule is unit tested.
+# Pure values (geometry, wire protocol, config, virtual-device capability
+# tables): no D-Bus, no devices, so every mapping and codec rule is unit tested.
 add_library(qindaborders_core STATIC
     src/core/config.cpp src/core/config.h
+    src/core/devicecaps.cpp src/core/devicecaps.h
     src/core/geometry.cpp src/core/geometry.h
     src/core/protocol.cpp src/core/protocol.h)
 target_include_directories(qindaborders_core PUBLIC src/core)
